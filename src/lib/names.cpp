@@ -107,6 +107,31 @@ std::string lower(const std::string &in)
     return out;
 }
 
+// US layout ASCII -> HID usage (+ shift flag).
+bool ascii_to_hid(char ch, uint8_t *usage, bool *shift)
+{
+    static const char digits[] = "1234567890";
+    static const struct { char c; uint8_t u; bool s; } map[] = {
+        {'\n', 0x28, false}, {'\t', 0x2b, false}, {' ', 0x2c, false}, {'-', 0x2d, false},
+        {'=', 0x2e, false}, {'[', 0x2f, false}, {']', 0x30, false}, {'\\', 0x31, false},
+        {';', 0x33, false}, {'\'', 0x34, false}, {'`', 0x35, false}, {',', 0x36, false},
+        {'.', 0x37, false}, {'/', 0x38, false},
+        {'!', 0x1e, true}, {'@', 0x1f, true}, {'#', 0x20, true}, {'$', 0x21, true},
+        {'%', 0x22, true}, {'^', 0x23, true}, {'&', 0x24, true}, {'*', 0x25, true},
+        {'(', 0x26, true}, {')', 0x27, true}, {'_', 0x2d, true}, {'+', 0x2e, true},
+        {'{', 0x2f, true}, {'}', 0x30, true}, {'|', 0x31, true}, {':', 0x33, true},
+        {'"', 0x34, true}, {'~', 0x35, true}, {'<', 0x36, true}, {'>', 0x37, true},
+        {'?', 0x38, true},
+    };
+    *shift = false;
+    if (ch >= 'a' && ch <= 'z') { *usage = static_cast<uint8_t>(0x04 + ch - 'a'); return true; }
+    if (ch >= 'A' && ch <= 'Z') { *usage = static_cast<uint8_t>(0x04 + ch - 'A'); *shift = true; return true; }
+    if (const char *p = ch ? std::strchr(digits, ch) : nullptr) { *usage = static_cast<uint8_t>(0x1e + (p - digits)); return true; }
+    for (const auto &m : map)
+        if (m.c == ch) { *usage = m.u; *shift = m.s; return true; }
+    return false;
+}
+
 int key_from_name(const std::string &n)
 {
     if (n.size() == 1 && n[0] >= 'a' && n[0] <= 'z')
@@ -149,11 +174,18 @@ int rossat_parse_shortcut(const char *text, uint8_t *modifiers, uint8_t *key)
     uint8_t mods = 0;
     int k = -1;
     size_t pos = 0;
-    while (pos <= s.size()) {
-        size_t plus = s.find('+', pos);
-        std::string part = s.substr(pos, plus == std::string::npos ? std::string::npos : plus - pos);
-        if (part.empty() && plus != std::string::npos) { // "ctrl++" -> plus key
+    while (true) {
+        std::string part;
+        size_t next; // index of the '+' separator after this part, or the end
+        if (pos < s.size() && s[pos] == '+') { // "ctrl++", "+": the plus key itself
             part = "equal";
+            next = pos + 1;
+            if (next < s.size() && s[next] != '+')
+                return ROSSAT_ERR_ARGUMENT;
+        } else {
+            size_t plus = s.find('+', pos);
+            part = s.substr(pos, plus == std::string::npos ? std::string::npos : plus - pos);
+            next = plus == std::string::npos ? s.size() : plus;
         }
         if (part == "shift") mods |= ROSSAT_MOD_SHIFT;
         else if (part == "ctrl" || part == "control") mods |= ROSSAT_MOD_CTRL;
@@ -166,14 +198,42 @@ int rossat_parse_shortcut(const char *text, uint8_t *modifiers, uint8_t *key)
             if (k < 0)
                 return ROSSAT_ERR_ARGUMENT;
         }
-        if (plus == std::string::npos)
+        if (next >= s.size())
             break;
-        pos = plus + 1;
+        pos = next + 1;
+        if (pos >= s.size())
+            return ROSSAT_ERR_ARGUMENT; // "ctrl+": nothing after the separator
     }
     if (k < 0)
         return ROSSAT_ERR_ARGUMENT;
     *modifiers = mods;
     *key = static_cast<uint8_t>(k);
+    return ROSSAT_OK;
+}
+
+int rossat_macro_from_text(const char *text, uint16_t delay_ms, rossat_macro *out, size_t *error_pos)
+{
+    if (!text || !out)
+        return ROSSAT_ERR_ARGUMENT;
+    out->count = 0;
+    uint16_t n = 0;
+    constexpr uint8_t LEFT_SHIFT = 0xe1;
+    for (size_t i = 0; text[i]; ++i) {
+        uint8_t usage = 0;
+        bool shift = false;
+        if (!ascii_to_hid(text[i], &usage, &shift) || n + (shift ? 4 : 2) > ROSSAT_MACRO_KEYSTROKES) {
+            if (error_pos)
+                *error_pos = i;
+            return ROSSAT_ERR_ARGUMENT;
+        }
+        if (shift)
+            out->keys[n++] = rossat_keystroke{LEFT_SHIFT, ROSSAT_KEY_PRESS, delay_ms};
+        out->keys[n++] = rossat_keystroke{usage, ROSSAT_KEY_PRESS, delay_ms};
+        out->keys[n++] = rossat_keystroke{usage, ROSSAT_KEY_RELEASE, delay_ms};
+        if (shift)
+            out->keys[n++] = rossat_keystroke{LEFT_SHIFT, ROSSAT_KEY_RELEASE, delay_ms};
+    }
+    out->count = n;
     return ROSSAT_OK;
 }
 
@@ -192,6 +252,7 @@ void rossat_format_shortcut(uint8_t modifiers, uint8_t key, char *buf, size_t le
     else if (key == 0x27) out += '0';
     else if (key >= 0x3a && key <= 0x45) { std::snprintf(tmp, sizeof tmp, "f%d", key - 0x3a + 1); out += tmp; }
     else if (key >= 0x68 && key <= 0x73) { std::snprintf(tmp, sizeof tmp, "f%d", key - 0x68 + 13); out += tmp; }
+    else if (key >= 0x59 && key <= 0x62) { std::snprintf(tmp, sizeof tmp, "kp%d", key == 0x62 ? 0 : key - 0x59 + 1); out += tmp; }
     else {
         const char *name = nullptr;
         for (const auto &k : KEYS)

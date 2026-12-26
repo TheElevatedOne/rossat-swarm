@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <signal.h>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +95,14 @@ long parse_long(const std::string &s, const char *what)
     return v;
 }
 
+uint8_t parse_byte(const std::string &s, const char *what)
+{
+    long v = parse_long(s, what);
+    if (v < 0 || v > 255)
+        fail("%s must be 0-255", what);
+    return static_cast<uint8_t>(v);
+}
+
 bool parse_bool(const std::string &s)
 {
     if (s == "on" || s == "1" || s == "true" || s == "yes")
@@ -122,7 +131,13 @@ bool parse_color(const std::string &s, rossat_color *c)
     c->r = (v >> 16) & 0xff;
     c->g = (v >> 8) & 0xff;
     c->b = v & 0xff;
-    c->a = alpha.empty() ? 255 : static_cast<uint8_t>(parse_long(alpha, "alpha") & 0xff);
+    c->a = 255;
+    if (at != std::string::npos) {
+        long a = parse_long(alpha, "alpha");
+        if (a < 0 || a > 255)
+            fail("alpha must be 0-255");
+        c->a = static_cast<uint8_t>(a);
+    }
     return true;
 }
 
@@ -179,11 +194,10 @@ void print_settings(const rossat_settings &s)
     std::printf("  Polling rate:    %d Hz\n", rossat_polling_rate_hz(s.polling_rate));
     std::printf("  Angle snapping:  %s\n", s.angle_snapping ? "on" : "off");
     std::printf("  Debounce time:   %d ms\n", s.debounce_ms);
-    const char *ename = rossat_effect_name(s.effect);
     uint8_t eff = 0;
     int by_engine = 0;
     rossat_effective_effect(g_pid, &s, &eff, &by_engine);
-    ename = rossat_effect_name(eff);
+    const char *ename = rossat_effect_name(eff);
     std::printf("  Lighting effect: %s (%d), %s\n", ename ? ename : "unknown", eff,
                 by_engine ? "rendered by the rossat engine (custom Easy-Shift colour possible)"
                           : "rendered by the mouse (Easy-Shift shows the built-in light blue)");
@@ -241,31 +255,6 @@ void hexdump(const char *title, const uint8_t *buf, size_t len)
             std::printf(" %02x", buf[j]);
         std::printf("\n");
     }
-}
-
-// US layout ASCII -> HID usage (+ shift flag).
-bool ascii_to_hid(char ch, uint8_t *usage, bool *shift)
-{
-    static const char *row_lower = "1234567890";
-    *shift = false;
-    if (ch >= 'a' && ch <= 'z') { *usage = static_cast<uint8_t>(0x04 + ch - 'a'); return true; }
-    if (ch >= 'A' && ch <= 'Z') { *usage = static_cast<uint8_t>(0x04 + ch - 'A'); *shift = true; return true; }
-    if (const char *p = std::strchr(row_lower, ch); p && ch) { *usage = static_cast<uint8_t>(0x1e + (p - row_lower)); return true; }
-    struct { char c; uint8_t u; bool s; } map[] = {
-        {'\n', 0x28, false}, {'\t', 0x2b, false}, {' ', 0x2c, false}, {'-', 0x2d, false},
-        {'=', 0x2e, false}, {'[', 0x2f, false}, {']', 0x30, false}, {'\\', 0x31, false},
-        {';', 0x33, false}, {'\'', 0x34, false}, {'`', 0x35, false}, {',', 0x36, false},
-        {'.', 0x37, false}, {'/', 0x38, false},
-        {'!', 0x1e, true}, {'@', 0x1f, true}, {'#', 0x20, true}, {'$', 0x21, true},
-        {'%', 0x22, true}, {'^', 0x23, true}, {'&', 0x24, true}, {'*', 0x25, true},
-        {'(', 0x26, true}, {')', 0x27, true}, {'_', 0x2d, true}, {'+', 0x2e, true},
-        {'{', 0x2f, true}, {'}', 0x30, true}, {'|', 0x31, true}, {':', 0x33, true},
-        {'"', 0x34, true}, {'~', 0x35, true}, {'<', 0x36, true}, {'>', 0x37, true},
-        {'?', 0x38, true},
-    };
-    for (const auto &m : map)
-        if (m.c == ch) { *usage = m.u; *shift = m.s; return true; }
-    return false;
 }
 
 struct options {
@@ -399,9 +388,7 @@ void apply_setting(rossat_settings &s, const std::string &kv)
                 break;
             pos = c + 1;
         }
-        if (!(mask & (1 << s.dpi_active)))
-            fail("the active DPI level must stay enabled");
-        s.dpi_enabled_mask = mask;
+        s.dpi_enabled_mask = mask; // checked against dpi-active in cmd_set
     } else if (key == "polling") {
         long hz = parse_long(val, key.c_str());
         int code = hz == 125 ? 0 : hz == 250 ? 1 : hz == 500 ? 2 : hz == 1000 ? 3 : -1;
@@ -430,8 +417,13 @@ void apply_setting(rossat_settings &s, const std::string &kv)
                 g_new_effect = n.v;
                 found = true;
             }
-        if (!found)
-            g_new_effect = static_cast<int>(parse_long(val, key.c_str()) & 0xff);
+        if (!found) {
+            char *end = nullptr;
+            long e = std::strtol(val.c_str(), &end, 0);
+            if (val.empty() || *end || e < 0 || e > ROSSAT_EFFECT_COLORWAVE)
+                fail("unknown effect '%s'", val.c_str());
+            g_new_effect = static_cast<int>(e);
+        }
     } else if (key == "render") {
         if (val != "engine" && val != "mouse")
             fail("render must be engine or mouse");
@@ -442,7 +434,10 @@ void apply_setting(rossat_settings &s, const std::string &kv)
             fail("theme must be 1-10");
         s.color_theme = static_cast<uint8_t>(0x80 | (th - 1));
     } else if (key == "speed") {
-        s.effect_speed = static_cast<uint8_t>(parse_long(val, key.c_str()) & 0xff);
+        long sp = parse_long(val, key.c_str());
+        if (sp < 1 || sp > 11)
+            fail("speed must be 1-11");
+        s.effect_speed = static_cast<uint8_t>(sp);
     } else if (key == "brightness") {
         long b = parse_long(val, key.c_str());
         if (b < 0 || b > 255)
@@ -478,6 +473,8 @@ int cmd_set(const options &o)
     check(rossat_read_settings(dev, resolve_profile(dev, o), &s), "read settings");
     for (const auto &kv : o.args)
         apply_setting(s, kv);
+    if (!(s.dpi_enabled_mask & (1 << s.dpi_active)))
+        fail("the active DPI level must stay enabled");
     if (g_new_effect >= 0 || g_new_render >= 0) {
         rossat_device_info info;
         rossat_get_info(dev, &info);
@@ -520,15 +517,16 @@ int cmd_bind(const options &o)
     check(rossat_read_buttons(dev, resolve_profile(dev, o), &b), "read buttons");
     b.buttons[btn].type = static_cast<uint8_t>(type);
     uint8_t mods = 0, key = 0;
-    if (type == ROSSAT_BT_SHORTCUT && o.args.size() == 3 &&
-        rossat_parse_shortcut(o.args[2].c_str(), &mods, &key) == ROSSAT_OK) {
+    if (type == ROSSAT_BT_SHORTCUT && o.args.size() == 3) {
+        if (rossat_parse_shortcut(o.args[2].c_str(), &mods, &key) != ROSSAT_OK)
+            fail("invalid key combination '%s' (e.g. ctrl+c, alt+f4, shift+win+s)", o.args[2].c_str());
         b.buttons[btn].param1 = mods;
         b.buttons[btn].param2 = key;
     } else {
         if (type == ROSSAT_BT_SHORTCUT && o.args.size() < 3)
             fail("shortcut needs a key combination, e.g. ctrl+c");
-        b.buttons[btn].param1 = o.args.size() > 2 ? static_cast<uint8_t>(parse_long(o.args[2], "P1")) : 0;
-        b.buttons[btn].param2 = o.args.size() > 3 ? static_cast<uint8_t>(parse_long(o.args[3], "P2")) : 0;
+        b.buttons[btn].param1 = o.args.size() > 2 ? parse_byte(o.args[2], "P1") : 0;
+        b.buttons[btn].param2 = o.args.size() > 3 ? parse_byte(o.args[3], "P2") : 0;
     }
     check(rossat_write_buttons(dev, &b), "write buttons");
     rossat_close(dev);
@@ -573,9 +571,12 @@ int cmd_macro(const options &o)
         else if (a == "--text") {
             text = next("--text");
             have_text = true;
-        } else if (a == "--delay")
-            delay = static_cast<int>(parse_long(next("--delay"), "delay"));
-        else if (a == "--name")
+        } else if (a == "--delay") {
+            long d = parse_long(next("--delay"), "delay");
+            if (d < 0 || d > 65535)
+                fail("delay must be 0-65535 ms");
+            delay = static_cast<int>(d);
+        } else if (a == "--name")
             name = next("--name");
         else
             fail("unknown macro option '%s'", a.c_str());
@@ -605,22 +606,14 @@ int cmd_macro(const options &o)
     m.mode = ROSSAT_MACRO_ON_PRESS;
     std::snprintf(m.set_name, sizeof m.set_name, "rossat");
     std::snprintf(m.name, sizeof m.name, "%s", name.c_str());
-    auto push = [&](uint8_t key, uint8_t action) {
-        if (m.count >= ROSSAT_MACRO_KEYSTROKES)
-            fail("macro too long");
-        m.keys[m.count++] = rossat_keystroke{key, action, static_cast<uint16_t>(delay)};
-    };
-    for (char ch : text) {
-        uint8_t usage;
-        bool shift;
-        if (!ascii_to_hid(ch, &usage, &shift))
-            fail("cannot type character '%s'", std::string(1, ch).c_str());
-        if (shift)
-            push(0xe1, ROSSAT_KEY_PRESS);
-        push(usage, ROSSAT_KEY_PRESS);
-        push(usage, ROSSAT_KEY_RELEASE);
-        if (shift)
-            push(0xe1, ROSSAT_KEY_RELEASE);
+    size_t bad = 0;
+    if (rossat_macro_from_text(text.c_str(), static_cast<uint16_t>(delay), &m, &bad) != ROSSAT_OK) {
+        // the character alone fits -> it is typeable and the text was too long
+        static rossat_macro probe;
+        const std::string ch(1, text[bad]);
+        if (rossat_macro_from_text(ch.c_str(), 0, &probe, nullptr) == ROSSAT_OK)
+            fail("macro too long (at most %s key events)", std::to_string(ROSSAT_MACRO_KEYSTROKES).c_str());
+        fail("cannot type character '%s' (US layout ASCII only)", ch.c_str());
     }
     check(rossat_write_macro(dev, &m), "write macro");
     rossat_buttons b;
@@ -732,6 +725,19 @@ int cmd_tdcu(const options &o)
     return 0;
 }
 
+// One line from the terminal; false on end of input or when interrupted.
+bool read_line(std::string *out)
+{
+    char buf[128];
+    out->clear();
+    if (!std::fgets(buf, sizeof buf, stdin))
+        return false;
+    *out = buf;
+    while (!out->empty() && (out->back() == '\n' || out->back() == '\r'))
+        out->pop_back();
+    return true;
+}
+
 int cmd_calibrate(const options &o)
 {
     rossat_device *dev = open_device(o);
@@ -740,34 +746,44 @@ int cmd_calibrate(const options &o)
                 "it in large circles and figure-eights until calibration completes.\n"
                 "Press Enter to start...");
     std::fflush(stdout);
-    std::getchar();
+    std::string answer;
+    read_line(&answer);
+    // From here on Ctrl+C must not leave the sensor in calibration mode: no
+    // SA_RESTART, so a blocked read returns and the result is discarded.
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
     check(rossat_calibration_start(dev), "start calibration");
     std::printf("Calibrating - keep moving the mouse");
     std::fflush(stdout);
-    int finished = 0;
-    for (int i = 0; i < 600 && !finished; ++i) {
+    int finished = 0, r = ROSSAT_OK;
+    for (int i = 0; i < 600 && !finished && !g_interrupted && r == ROSSAT_OK; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (i < 10)
             continue; // give the sensor time to enter calibration
-        check(rossat_calibration_poll(dev, &finished), "calibration");
+        r = rossat_calibration_poll(dev, &finished);
         if (i % 10 == 0) {
             std::printf(".");
             std::fflush(stdout);
         }
     }
     std::printf("\n");
-    if (!finished) {
+    if (!finished || r != ROSSAT_OK) {
         rossat_calibration_finish(dev, 0);
-        fail("calibration did not finish within 60 s, discarded");
+        rossat_close(dev);
+        if (r != ROSSAT_OK)
+            die("calibration (discarded)", r);
+        fail(g_interrupted ? "calibration interrupted, discarded"
+                           : "calibration did not finish within 60 s, discarded");
     }
     rossat_tdcu t;
     check(rossat_read_tdcu(dev, &t), "read TDCU");
     std::printf("Calibration finished (value 0x%04x). Save it? [Y/n] ", t.value);
     std::fflush(stdout);
-    int c = std::getchar();
-    if (c == '\n')
-        c = std::getchar();
-    bool save = !(c == 'n' || c == 'N');
+    read_line(&answer);
+    bool save = !g_interrupted && !(answer[0] == 'n' || answer[0] == 'N');
     check(rossat_calibration_finish(dev, save ? 1 : 0), "finish calibration");
     std::printf(save ? "Saved.\n" : "Discarded.\n");
     rossat_close(dev);

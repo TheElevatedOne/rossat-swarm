@@ -11,7 +11,8 @@
  *
  * Every function that talks to the device returns ROSSAT_OK (0) on success or
  * a negative rossat_error code. Functions are not thread safe for the same
- * rossat_device handle.
+ * rossat_device handle; separate handles (other threads, other processes) are
+ * serialised by a lock file in $XDG_RUNTIME_DIR.
  */
 #ifndef ROSSAT_ROSSAT_H
 #define ROSSAT_ROSSAT_H
@@ -337,6 +338,13 @@ typedef struct rossat_macro {
 ROSSAT_API int rossat_read_macro(rossat_device *dev, uint8_t profile, uint8_t button, rossat_macro *out);
 /* Also remember to assign ROSSAT_BT_MACRO to the button. */
 ROSSAT_API int rossat_write_macro(rossat_device *dev, const rossat_macro *in);
+/* Replaces the keystrokes of *out with the ones typing `text` (US layout:
+ * printable ASCII, '\n' and '\t'), each event followed by delay_ms; the other
+ * fields of *out are left alone. Returns ROSSAT_ERR_ARGUMENT if a character
+ * cannot be typed or the text needs more than ROSSAT_MACRO_KEYSTROKES events;
+ * *error_pos (may be NULL) is then the index of the first character that did
+ * not fit. No I/O. */
+ROSSAT_API int rossat_macro_from_text(const char *text, uint16_t delay_ms, rossat_macro *out, size_t *error_pos);
 
 /* ------------------------------------------------------------------------ */
 /* Direct ("software") lighting, as used by Swarm's AIMO engine             */
@@ -399,7 +407,10 @@ ROSSAT_API int  rossat_engine_start(const char *path, rossat_engine_mode mode, r
 /* Stops the thread and hands the LEDs back to the firmware. */
 ROSSAT_API void rossat_engine_stop(rossat_engine *engine);
 ROSSAT_API void rossat_engine_get_status(rossat_engine *engine, rossat_engine_status *out);
-/* Ask the engine to re-read the active profile (e.g. after writing settings). */
+/* Ask the engine to re-read the active profile at once. Not needed after
+ * rossat_write_settings(), rossat_set_active_profile() or the *_save()
+ * functions: those tell a running engine - in this or any other process of
+ * the user - to reload by themselves. */
 ROSSAT_API void rossat_engine_reload(rossat_engine *engine);
 
 /* Easy-Shift[+] lighting: while the Easy-Shift button is held, the engine

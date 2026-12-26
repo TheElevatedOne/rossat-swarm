@@ -20,6 +20,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -245,8 +246,7 @@ using clock_type = std::chrono::steady_clock;
 
 int acquire_lock()
 {
-    const char *dir = std::getenv("XDG_RUNTIME_DIR");
-    std::string path = std::string(dir && *dir ? dir : "/tmp") + "/rossat-engine.lock";
+    std::string path = rossat_internal::engine_lock_path();
     int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0)
         return -1;
@@ -255,6 +255,21 @@ int acquire_lock()
         return -1;
     }
     return fd;
+}
+
+// mtime of the engine lock file; rossat_internal::notify_engine() moves it
+// whenever any process writes settings.
+timespec lock_mtime(int fd)
+{
+    struct stat st {};
+    if (fd < 0 || ::fstat(fd, &st) != 0)
+        return timespec{0, 0};
+    return st.st_mtim;
+}
+
+bool same_time(const timespec &a, const timespec &b)
+{
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
 }
 
 void set_status(rossat_engine *e, const rossat_engine_status &s)
@@ -285,6 +300,11 @@ void run(rossat_engine *e)
     std::memset(last, 0xff, sizeof last);
     auto last_profile_check = clock_type::now() - std::chrono::seconds(10);
     auto prev = clock_type::now();
+    // settings written by another handle or process (see notify_engine);
+    // several writes in a row (GUI apply) are answered with one reload
+    timespec stamp = lock_mtime(e->lock_fd);
+    bool stamp_pending = false;
+    auto stamp_changed_at = clock_type::now();
 
     auto fail = [&](int err) {
         st.last_error = err;
@@ -294,6 +314,25 @@ void run(rossat_engine *e)
             rossat_close(dev);
         dev = nullptr;
         set_status(e, st);
+    };
+
+    // Stores a brightness changed by the step buttons in the profile.
+    auto persist_brightness = [&]() -> bool {
+        brightness_dirty = false;
+        int r = rossat_write_settings(dev, &settings);
+        stamp = lock_mtime(e->lock_fd); // our own write, not a reason to reload
+        stamp_pending = false;
+        if (r != ROSSAT_OK) {
+            fail(r);
+            return false;
+        }
+        // storing a profile makes the firmware take the LEDs back
+        if (rendering && set_led_mode_fast(dev, true) != ROSSAT_OK) {
+            fail(ROSSAT_ERR_IO);
+            return false;
+        }
+        std::memset(last, 0xff, sizeof last);
+        return true;
     };
 
     while (!e->stop) {
@@ -311,6 +350,16 @@ void run(rossat_engine *e)
         }
 
         auto now = clock_type::now();
+        timespec mtime = lock_mtime(e->lock_fd);
+        if (!same_time(mtime, stamp)) {
+            stamp = mtime;
+            stamp_pending = true;
+            stamp_changed_at = now;
+        }
+        if (stamp_pending && now - stamp_changed_at > std::chrono::milliseconds(120)) {
+            stamp_pending = false;
+            e->reload = true;
+        }
         if (e->reload || now - last_profile_check > std::chrono::seconds(2)) {
             last_profile_check = now;
             uint8_t active = 0;
@@ -320,6 +369,12 @@ void run(rossat_engine *e)
                 continue;
             }
             if (active != profile || e->reload.exchange(false)) {
+                stamp_pending = false;
+                // a button brightness change not stored yet belongs to the
+                // profile loaded so far: store it before reading again
+                if (brightness_dirty && profile != 0xff && !persist_brightness())
+                    continue;
+                brightness_dirty = false;
                 r = rossat_read_settings(dev, active, &settings);
                 if (r != ROSSAT_OK) {
                     fail(r);
@@ -413,18 +468,8 @@ void run(rossat_engine *e)
         // Persist button brightness changes once the presses stop (the
         // firmware effects only see the value stored in the profile).
         if (brightness_dirty && clock_type::now() - brightness_changed_at > std::chrono::milliseconds(400)) {
-            brightness_dirty = false;
-            int r = rossat_write_settings(dev, &settings);
-            if (r != ROSSAT_OK) {
-                fail(r);
+            if (!persist_brightness())
                 continue;
-            }
-            // storing a profile makes the firmware take the LEDs back
-            if (rendering && set_led_mode_fast(dev, true) != ROSSAT_OK) {
-                fail(ROSSAT_ERR_IO);
-                continue;
-            }
-            std::memset(last, 0xff, sizeof last);
         }
 
         // Any profile write (GUI, CLI, Swarm) returns the LEDs to the

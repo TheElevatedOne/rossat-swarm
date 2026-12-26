@@ -1,0 +1,96 @@
+#compdef rossat-cli
+
+_rossat-cli() {
+    local curcontext="$curcontext" state line ret=1
+    typeset -A opt_args
+    local -a commands effects types buttons
+    commands=(
+        'list:list supported devices'
+        'info:device, firmware and active profile'
+        'profile:show or switch the active profile'
+        'show:show the settings of a profile'
+        'set:change settings (KEY=VALUE ...)'
+        'buttons:show the button assignment'
+        'bind:assign a function to a button'
+        'reset-buttons:restore the factory button layout'
+        'types:list button function names'
+        'macro:show or store a text macro'
+        'direct:host-controlled LED colours'
+        'dump:hex dump of the raw reports'
+        'shift-light:lighting while Easy-Shift is held'
+        'calibrate:sensor calibration for your surface'
+        'tdcu:show the stored sensor calibration'
+        'engine:run the lighting engine'
+        'backup:save all profiles to a file'
+        'restore:write a backup to the mouse'
+    )
+    effects=(off fully-lit blinking breathing heartbeat color-cycle snake breathing-2 heartbeat-2 aimo colorwave)
+    types=(unused click menu universal-scroll double-click shortcut disabled forward backward tilt-left tilt-right scroll-up scroll-down quicklaunch profile-cycle profile-up profile-down dpi-cycle dpi-up dpi-down windows-key open-driver open-player prev-track next-track play-pause stop mute volume-up volume-down macro timer timer-stop easyaim-1 easyaim-2 easyaim-3 easyaim-4 easyaim-5 easyshift easyshift-other easyshift-lock easyshift-all easyshift-lock-all brightness-up brightness-down)
+    buttons=({1..12} shift+{1..12})
+
+    _arguments -C \
+        '(-d --device)'{-d,--device}'[hidraw path of the mouse]:device:_files -g "/dev/hidraw*"' \
+        '(-p --profile)'{-p,--profile}'[profile to work on]:profile:(1 2 3 4 5)' \
+        '(- *)'{-h,--help}'[show help]' \
+        '(- *)--version[show the version]' \
+        '1:command:->command' \
+        '*::argument:->args' && ret=0
+
+    case $state in
+        command)
+            _describe -t commands 'command' commands && ret=0 ;;
+        args)
+            case $line[1] in
+                profile)
+                    _values 'profile' 1 2 3 4 5 && ret=0 ;;
+                set)
+                    if compset -P '*='; then
+                        case ${IPREFIX%=} in
+                            dpi[1-5]) _message 'DPI or XxY, 100-16000 in steps of 50' ;;
+                            dpi-active) _values 'level' 1 2 3 4 5 && ret=0 ;;
+                            dpi-enabled) _message 'enabled levels, e.g. 1,2,3' ;;
+                            polling) _values 'Hz' 125 250 500 1000 && ret=0 ;;
+                            angle-snapping) _values 'state' on off && ret=0 ;;
+                            debounce) _message 'milliseconds (factory 8)' ;;
+                            effect) _values 'effect' $effects && ret=0 ;;
+                            render) _values 'renderer' engine mouse && ret=0 ;;
+                            theme) _values 'AIMO theme' {1..10} && ret=0 ;;
+                            speed) _values 'speed' {1..11} && ret=0 ;;
+                            brightness) _message 'brightness 0-255' ;;
+                            led) _message 'all|wheel|left|right|N[,N..]:#RRGGBB[@ALPHA]' ;;
+                            led-enable) _values 'LEDs' all none && ret=0 ;;
+                        esac
+                    else
+                        compadd -S = -- dpi1 dpi2 dpi3 dpi4 dpi5 dpi-active dpi-enabled polling \
+                            angle-snapping debounce effect render theme speed brightness led led-enable && ret=0
+                    fi ;;
+                bind)
+                    case $CURRENT in
+                        2) _values 'button' $buttons && ret=0 ;;
+                        3) _values 'function' $types && ret=0 ;;
+                        *) _message 'key combination (ctrl+c) or raw parameters' ;;
+                    esac ;;
+                macro)
+                    _arguments \
+                        '(-b --button)'{-b,--button}'[button]:button:('"${(j: :)buttons}"')' \
+                        '--text[text to type]:text:' \
+                        '--delay[delay after each key event]:milliseconds:' \
+                        '--name[macro name]:name:' \
+                        '(-p --profile)'{-p,--profile}'[profile]:profile:(1 2 3 4 5)' && ret=0 ;;
+                direct)
+                    _values 'colours' off && ret=0
+                    _message '#RRGGBB, or 11 comma separated colours' ;;
+                shift-light)
+                    _values 'option' on off solid pulse && ret=0 ;;
+                engine)
+                    _arguments '--mode[what to render]:mode:(auto aimo heartbeat)' && ret=0 ;;
+                backup|restore)
+                    _files && ret=0 ;;
+                show|buttons|reset-buttons|dump)
+                    _arguments '(-p --profile)'{-p,--profile}'[profile]:profile:(1 2 3 4 5)' && ret=0 ;;
+            esac ;;
+    esac
+    return ret
+}
+
+_rossat-cli "$@"

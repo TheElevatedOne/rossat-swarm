@@ -53,9 +53,17 @@ ini read_ini(const std::string &path)
     return out;
 }
 
+void make_dirs(const std::string &dir)
+{
+    for (size_t pos = 1; pos != std::string::npos;) {
+        pos = dir.find('/', pos + 1);
+        ::mkdir(dir.substr(0, pos).c_str(), 0755);
+    }
+}
+
 bool write_ini(const std::string &path, const ini &data)
 {
-    ::mkdir(config_dir().c_str(), 0755);
+    make_dirs(config_dir());
     std::string tmp = path + ".tmp";
     {
         std::ofstream f(tmp);
@@ -71,7 +79,10 @@ bool write_ini(const std::string &path, const ini &data)
         if (!f)
             return false;
     }
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
+    if (std::rename(tmp.c_str(), path.c_str()) != 0)
+        return false;
+    rossat_internal::notify_engine();
+    return true;
 }
 
 std::string section_name(uint8_t profile)
@@ -116,6 +127,7 @@ extern "C" int rossat_shift_lighting_save(uint16_t pid, uint8_t profile, const r
         return ROSSAT_ERR_ARGUMENT;
     std::string path = config_path(pid);
     ini data = read_ini(path);
+    const ini before = data;
     auto &sec = data[section_name(profile)];
     char color[8];
     std::snprintf(color, sizeof color, "#%02x%02x%02x", in->color.r, in->color.g, in->color.b);
@@ -123,6 +135,8 @@ extern "C" int rossat_shift_lighting_save(uint16_t pid, uint8_t profile, const r
     sec["shift_style"] = in->style == ROSSAT_SHIFT_PULSE ? "pulse" : "solid";
     sec["shift_color"] = color;
     sec["shift_brightness"] = std::to_string(in->color.a);
+    if (data == before)
+        return ROSSAT_OK; // nothing changed: no rewrite, no engine reload
     return write_ini(path, data) ? ROSSAT_OK : ROSSAT_ERR_IO;
 }
 
@@ -147,7 +161,10 @@ extern "C" int rossat_engine_effect_save(uint16_t pid, uint8_t profile, uint8_t 
         return ROSSAT_ERR_ARGUMENT;
     std::string path = config_path(pid);
     ini data = read_ini(path);
+    const ini before = data;
     data[section_name(profile)]["engine_effect"] = std::to_string(effect);
+    if (data == before)
+        return ROSSAT_OK;
     return write_ini(path, data) ? ROSSAT_OK : ROSSAT_ERR_IO;
 }
 

@@ -1,0 +1,6 @@
+#compdef rossat-swarm
+
+_arguments \
+    '--page=[page to open]:page:(settings buttons illumination advanced)' \
+    '(-m --minimized)'{-m,--minimized}'[start hidden in the system tray]' \
+    '(- *)'{-h,--help}'[show help]'

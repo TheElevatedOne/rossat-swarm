@@ -59,7 +59,8 @@ yay -S rossat-swarm-bin      # or rossat-swarm-git
 ```
 
 Both pull in `hidapi`, `gtk3` and `libayatana-appindicator` and install the udev
-rule, the desktop entry, the icon and the `rossat-engine` user service.
+rule, the desktop entry, the icon, the `rossat-engine` user service and shell
+completions for bash, zsh and fish.
 
 ### Release tarball
 
@@ -128,6 +129,8 @@ rossat-cli dump                         # raw hex of the reports
 
 `rossat-cli --help` lists every key; `rossat-cli types` lists button functions.
 Profiles, DPI levels, buttons and LEDs are numbered from 1 on the command line.
+Tab completion for bash, zsh and fish is installed with the packages and by
+`cmake --install` (sources in [`completions/`](completions)).
 
 ## GUI and system tray
 
@@ -180,7 +183,12 @@ these has to run:
 Only one engine runs at a time; the GUI shows when the service already owns it.
 The engine follows the active profile, so switching profiles on the mouse
 switches effects too, re-takes the LEDs whenever a profile write hands them back
-to the firmware, and returns them to the firmware when it stops.
+to the firmware, and returns them to the firmware when it stops. It also picks
+up changes made by `rossat-cli` or the GUI in another process within a moment
+(brightness, colours, effect, Easy-Shift[+] lighting) – no restart needed.
+
+The GUI, the CLI and the engine can use the mouse at the same time: every
+exchange with it is serialised through a lock file in `$XDG_RUNTIME_DIR`.
 
 ## Library
 
@@ -231,6 +239,7 @@ include/rossat/rossat.h   public C API
 src/lib/                  protocol + HID transport (hidapi)
 src/cli/                  rossat-cli
 src/gui/                  rossat-swarm (GTK3)
+completions/              bash, zsh and fish completions for rossat-cli and rossat-swarm
 data/                     icon, CSS, udev rule, desktop file, user service, pkg-config template
 docs/PROTOCOL.md          reverse-engineered protocol and firmware notes
 tools/re/                 scripts used for the reverse engineering

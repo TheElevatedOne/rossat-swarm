@@ -87,6 +87,79 @@ int main()
     CHECK(rossat_button_type_from_string("nonsense") == -1);
     CHECK(rossat_polling_rate_hz(ROSSAT_POLLING_500HZ) == 500);
 
+    // shortcuts: text -> modifier mask + HID usage and back
+    struct { const char *text; int ok; uint8_t mods, key; const char *back; } shortcuts[] = {
+        {"ctrl+c", 1, ROSSAT_MOD_CTRL, 0x06, "ctrl+c"},
+        {"Shift+Win+S", 1, ROSSAT_MOD_SHIFT | ROSSAT_MOD_WIN, 0x16, "shift+win+s"},
+        {"alt+f4", 1, ROSSAT_MOD_ALT, 0x3d, "alt+f4"},
+        {"f13", 1, 0, 0x68, "f13"},
+        {"ctrl++", 1, ROSSAT_MOD_CTRL, 0x2e, "ctrl+equal"}, // the plus key
+        {"+", 1, 0, 0x2e, "equal"},
+        {"kp1", 1, 0, 0x59, "kp1"},
+        {"kp0", 1, 0, 0x62, "kp0"},
+        {"0x64", 1, 0, 0x64, "0x64"},
+        {"ctrl+", 0, 0, 0, ""},   // separator without a key
+        {"++", 0, 0, 0, ""},
+        {"+c", 0, 0, 0, ""},
+        {"ctrl", 0, 0, 0, ""},    // modifiers only
+        {"a+b", 0, 0, 0, ""},     // two keys
+        {"", 0, 0, 0, ""},
+        {"nonsense", 0, 0, 0, ""},
+    };
+    for (const auto &sc : shortcuts) {
+        uint8_t mods = 0xee, key = 0xee;
+        int r = rossat_parse_shortcut(sc.text, &mods, &key);
+        CHECK((r == ROSSAT_OK) == (sc.ok != 0));
+        if (r != ROSSAT_OK || !sc.ok) {
+            if (r == ROSSAT_OK || sc.ok)
+                std::fprintf(stderr, "  shortcut '%s'\n", sc.text);
+            continue;
+        }
+        char text[32];
+        rossat_format_shortcut(mods, key, text, sizeof text);
+        CHECK(mods == sc.mods && key == sc.key && std::strcmp(text, sc.back) == 0);
+        if (mods != sc.mods || key != sc.key || std::strcmp(text, sc.back) != 0)
+            std::fprintf(stderr, "  shortcut '%s' -> %02x %02x '%s'\n", sc.text, mods, key, text);
+    }
+
+    // text macros
+    static rossat_macro m;
+    std::memset(&m, 0, sizeof m);
+    m.profile = 3;
+    size_t bad = 99;
+    CHECK(rossat_macro_from_text("aB!", 20, &m, &bad) == ROSSAT_OK);
+    CHECK(m.count == 2 + 4 + 4 && m.profile == 3);
+    CHECK(m.keys[0].key == 0x04 && m.keys[0].action == ROSSAT_KEY_PRESS && m.keys[0].delay_ms == 20);
+    CHECK(m.keys[1].key == 0x04 && m.keys[1].action == ROSSAT_KEY_RELEASE);
+    CHECK(m.keys[2].key == 0xe1 && m.keys[3].key == 0x05 && m.keys[5].key == 0xe1 &&
+          m.keys[5].action == ROSSAT_KEY_RELEASE);
+    CHECK(m.keys[7].key == 0x1e); // '!' = shift + 1
+    CHECK(rossat_macro_from_text("", 0, &m, nullptr) == ROSSAT_OK && m.count == 0);
+    CHECK(rossat_macro_from_text("ab\x01" "c", 0, &m, &bad) == ROSSAT_ERR_ARGUMENT && bad == 2 && m.count == 0);
+    char longtext[ROSSAT_MACRO_KEYSTROKES / 2 + 2];
+    std::memset(longtext, 'x', sizeof longtext);
+    longtext[sizeof longtext - 1] = '\0'; // one character more than fits
+    CHECK(rossat_macro_from_text(longtext, 0, &m, &bad) == ROSSAT_ERR_ARGUMENT && bad == ROSSAT_MACRO_KEYSTROKES / 2);
+    longtext[ROSSAT_MACRO_KEYSTROKES / 2] = '\0';
+    CHECK(rossat_macro_from_text(longtext, 0, &m, nullptr) == ROSSAT_OK && m.count == ROSSAT_MACRO_KEYSTROKES);
+
+    // renderers: disabled LEDs stay dark, brightness 0 is dark, effect ids out of range do not crash
+    rossat_color frame[ROSSAT_LED_COUNT];
+    back.led_enable_mask = 0x7fe; // wheel off
+    for (int effect = 0; effect < 256; ++effect) {
+        rossat_render_frame(&back, static_cast<uint8_t>(effect), 1.234 * effect, 0.5, frame);
+        CHECK(frame[0].r == 0 && frame[0].g == 0 && frame[0].b == 0);
+    }
+    rossat_render_frame(&back, ROSSAT_EFFECT_FULLY_LIT, 0, 0, frame);
+    CHECK(frame[10].r == 10 && frame[10].g == 0x50 && frame[10].b == 0);
+    back.brightness = 0;
+    rossat_render_frame(&back, ROSSAT_EFFECT_AIMO, 3.0, 1.0, frame);
+    for (const auto &c : frame)
+        CHECK(c.r == 0 && c.g == 0 && c.b == 0);
+    rossat_color theme[3];
+    rossat_aimo_theme(99, theme); // out of range -> theme 1
+    CHECK(theme[0].r == 0xff && theme[0].g == 0x00 && theme[2].r == 0xe6);
+
     if (failures)
         std::fprintf(stderr, "%d check(s) failed\n", failures);
     else

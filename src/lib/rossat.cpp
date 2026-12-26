@@ -9,12 +9,42 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace rossat_internal {
+
+std::string runtime_path(const std::string &name)
+{
+    const char *dir = std::getenv("XDG_RUNTIME_DIR");
+    if (dir && *dir)
+        return std::string(dir) + "/" + name;
+    return "/tmp/" + name + "-" + std::to_string(static_cast<unsigned long>(::getuid()));
+}
+
+std::string engine_lock_path()
+{
+    return runtime_path("rossat-engine.lock");
+}
+
+void notify_engine()
+{
+    // no engine has run yet -> no file -> nothing to tell
+    ::utimensat(AT_FDCWD, engine_lock_path().c_str(), nullptr, 0);
+}
+
+} // namespace rossat_internal
 
 namespace {
 
@@ -233,6 +263,41 @@ int ensure_init()
     return g_initialised ? ROSSAT_OK : rossat_init();
 }
 
+int open_device_lock(const char *hid_path)
+{
+    const char *base = std::strrchr(hid_path, '/');
+    std::string name = std::string("rossat-") + (base ? base + 1 : hid_path) + ".lock";
+    return ::open(rossat_internal::runtime_path(name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+}
+
+// Holds the device lock for one exchange. Two handles that interleave their
+// select/read or write/status reports read each other's data ("unexpected
+// answer from device"), so every multi-report exchange takes this lock.
+// Single reports (LED frames, status reads) do not need it.
+class device_lock {
+public:
+    explicit device_lock(rossat_device *dev) : dev_(dev)
+    {
+        if (!dev_ || dev_->lock_fd < 0)
+            return;
+        if (dev_->lock_depth++ == 0)
+            while (::flock(dev_->lock_fd, LOCK_EX) != 0 && errno == EINTR) {
+            }
+    }
+    ~device_lock()
+    {
+        if (!dev_ || dev_->lock_fd < 0)
+            return;
+        if (--dev_->lock_depth == 0)
+            ::flock(dev_->lock_fd, LOCK_UN);
+    }
+    device_lock(const device_lock &) = delete;
+    device_lock &operator=(const device_lock &) = delete;
+
+private:
+    rossat_device *dev_;
+};
+
 } // namespace
 
 extern "C" {
@@ -314,6 +379,7 @@ int rossat_open(const char *path, rossat_device **out)
     auto *dev = new rossat_device;
     dev->hid = h;
     dev->info = *chosen;
+    dev->lock_fd = open_device_lock(chosen->path); // -1: run unlocked
     *out = dev;
     return ROSSAT_OK;
 }
@@ -324,6 +390,8 @@ void rossat_close(rossat_device *dev)
         return;
     if (dev->hid)
         hid_close(dev->hid);
+    if (dev->lock_fd >= 0)
+        ::close(dev->lock_fd);
     delete dev;
 }
 
@@ -366,6 +434,7 @@ int rossat_feature_get(rossat_device *dev, uint8_t *buf, size_t len)
 
 int rossat_feature_set(rossat_device *dev, const uint8_t *buf, size_t len)
 {
+    device_lock lock(dev);
     return set_raw(dev, buf, len, true);
 }
 
@@ -386,6 +455,7 @@ int rossat_get_active_profile(rossat_device *dev, uint8_t *profile, uint8_t *cou
 
 int rossat_set_active_profile(rossat_device *dev, uint8_t profile)
 {
+    device_lock lock(dev);
     uint8_t current = 0, count = ROSSAT_PROFILE_COUNT;
     int r = rossat_get_active_profile(dev, &current, &count);
     if (r != ROSSAT_OK)
@@ -395,7 +465,10 @@ int rossat_set_active_profile(rossat_device *dev, uint8_t profile)
     if (profile >= count)
         return ROSSAT_ERR_ARGUMENT;
     const uint8_t buf[4] = {REPORT_PROFILE, 4, profile, count};
-    return set_raw(dev, buf, sizeof buf, true);
+    r = set_raw(dev, buf, sizeof buf, true);
+    if (r == ROSSAT_OK)
+        rossat_internal::notify_engine();
+    return r;
 }
 
 /* ---- settings ---------------------------------------------------------- */
@@ -500,6 +573,7 @@ int rossat_read_settings_raw(rossat_device *dev, uint8_t profile, uint8_t buf[RO
 {
     if (profile >= ROSSAT_PROFILE_COUNT || !buf)
         return ROSSAT_ERR_ARGUMENT;
+    device_lock lock(dev);
     int r = select_data(dev, profile, SELECT_SETTINGS);
     if (r != ROSSAT_OK)
         return r;
@@ -520,7 +594,11 @@ int rossat_write_settings_raw(rossat_device *dev, uint8_t buf[ROSSAT_SETTINGS_SI
     buf[0] = REPORT_SETTINGS;
     buf[1] = ROSSAT_SETTINGS_SIZE;
     put_checksum(buf, ROSSAT_SETTINGS_SIZE);
-    return set_raw(dev, buf, ROSSAT_SETTINGS_SIZE, true);
+    device_lock lock(dev);
+    int r = set_raw(dev, buf, ROSSAT_SETTINGS_SIZE, true);
+    if (r == ROSSAT_OK)
+        rossat_internal::notify_engine();
+    return r;
 }
 
 int rossat_read_settings(rossat_device *dev, uint8_t profile, rossat_settings *out)
@@ -546,7 +624,11 @@ int rossat_write_settings(rossat_device *dev, const rossat_settings *in)
             return ROSSAT_ERR_ARGUMENT;
     uint8_t raw[ROSSAT_SETTINGS_SIZE];
     rossat_settings_encode(in, raw);
-    return set_raw(dev, raw, sizeof raw, true);
+    device_lock lock(dev);
+    int r = set_raw(dev, raw, sizeof raw, true);
+    if (r == ROSSAT_OK)
+        rossat_internal::notify_engine();
+    return r;
 }
 
 /* ---- buttons ----------------------------------------------------------- */
@@ -555,6 +637,7 @@ int rossat_read_buttons(rossat_device *dev, uint8_t profile, rossat_buttons *out
 {
     if (!out || profile >= ROSSAT_PROFILE_COUNT)
         return ROSSAT_ERR_ARGUMENT;
+    device_lock lock(dev);
     int r = select_data(dev, profile, SELECT_BUTTONS);
     if (r != ROSSAT_OK)
         return r;
@@ -584,6 +667,7 @@ int rossat_write_buttons(rossat_device *dev, const rossat_buttons *in)
         p[1] = in->buttons[i].param1;
         p[2] = in->buttons[i].param2;
     }
+    device_lock lock(dev);
     return set_raw(dev, raw, sizeof raw, true);
 }
 
@@ -594,6 +678,7 @@ int rossat_read_macro(rossat_device *dev, uint8_t profile, uint8_t button, rossa
     if (!out || profile >= ROSSAT_PROFILE_COUNT || button >= ROSSAT_BUTTON_COUNT)
         return ROSSAT_ERR_ARGUMENT;
 
+    device_lock lock(dev);
     std::vector<uint8_t> blob(ROSSAT_MACRO_SIZE, 0);
     const uint8_t selects[2] = {SELECT_MACRO_1, SELECT_MACRO_2};
     for (int chunk = 0; chunk < 2; ++chunk) {
@@ -654,6 +739,7 @@ int rossat_write_macro(rossat_device *dev, const rossat_macro *in)
     }
     put16(b + MACRO_CSUM_OFFSET, rossat_checksum(b, MACRO_CSUM_OFFSET));
 
+    device_lock lock(dev);
     for (int chunk = 0; chunk < 2; ++chunk) {
         std::vector<uint8_t> rep(MACRO_CHUNK_REPORT, 0);
         rep[0] = REPORT_MACRO;
@@ -711,6 +797,7 @@ int rossat_calibration_poll(rossat_device *dev, int *finished)
 int rossat_calibration_finish(rossat_device *dev, int save)
 {
     const uint8_t buf[ROSSAT_DCU_SIZE] = {REPORT_TDCU, ROSSAT_DCU_SIZE, 2, static_cast<uint8_t>(save ? 1 : 0), 0, 0};
+    device_lock lock(dev);
     return set_raw(dev, buf, sizeof buf, true);
 }
 
@@ -722,6 +809,7 @@ int rossat_set_direct_lighting(rossat_device *dev, int enable)
     // they are multiplied by the profile brightness (0 = invisible)
     const uint8_t buf[6] = {REPORT_LED_MODE, 6, 1, static_cast<uint8_t>(enable ? 1 : 0),
                             static_cast<uint8_t>(enable ? 0xff : 0), 0xff};
+    device_lock lock(dev);
     return set_raw(dev, buf, sizeof buf, true);
 }
 

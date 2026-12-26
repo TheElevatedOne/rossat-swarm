@@ -106,7 +106,10 @@ struct app_state {
     bool updating = false; // suppress signal feedback while filling widgets
     rossat_settings settings{};
     rossat_buttons button_data{};
+    rossat_buttons loaded_buttons{}; // as last read, to write only what changed
     guint hotplug_source = 0;
+    int tick = 0;
+    GtkWidget *calib_dialog = nullptr;
 };
 
 /* ---- small helpers ---------------------------------------------------- */
@@ -568,6 +571,7 @@ void fill(app_state *s)
         if (b.type == ROSSAT_BT_SHORTCUT)
             rossat_format_shortcut(b.param1, b.param2, sc, sizeof sc);
         gtk_entry_set_text(GTK_ENTRY(s->buttons[i].text), sc);
+        g_object_set_data(G_OBJECT(s->buttons[i].text), "rs-dirty", nullptr);
         update_button_row_sensitivity(s, i);
     }
     update_raw_view(s);
@@ -606,7 +610,8 @@ void update_profile_buttons(app_state *s)
 
 void disconnect(app_state *s, const char *why);
 
-bool load_profile(app_state *s)
+// quiet: keep the status line (the caller reports its own result)
+bool load_profile(app_state *s, bool quiet = false)
 {
     if (!s->dev)
         return false;
@@ -616,8 +621,9 @@ bool load_profile(app_state *s)
         gdk_window_set_cursor(gw, busy);
     while (gtk_events_pending())
         gtk_main_iteration();
-
-    int r = rossat_read_settings(s->dev, static_cast<uint8_t>(s->edit_profile), &s->settings);
+    int r = ROSSAT_ERR_NO_DEVICE; // unplugged while the events ran
+    if (s->dev)
+        r = rossat_read_settings(s->dev, static_cast<uint8_t>(s->edit_profile), &s->settings);
     if (r == ROSSAT_OK)
         r = rossat_read_buttons(s->dev, static_cast<uint8_t>(s->edit_profile), &s->button_data);
 
@@ -626,6 +632,8 @@ bool load_profile(app_state *s)
     if (busy)
         g_object_unref(busy);
 
+    if (!s->dev)
+        return false;
     if (r != ROSSAT_OK) {
         if (r == ROSSAT_ERR_IO)
             disconnect(s, "Device disconnected");
@@ -634,11 +642,14 @@ bool load_profile(app_state *s)
         return false;
     }
     s->loaded = true;
+    s->loaded_buttons = s->button_data;
     fill(s);
     update_tdcu_label(s);
-    char msg[96];
-    std::snprintf(msg, sizeof msg, "Connected — editing profile %d", s->edit_profile + 1);
-    set_status(s, msg, "connected");
+    if (!quiet) {
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "Connected — editing profile %d", s->edit_profile + 1);
+        set_status(s, msg, "connected");
+    }
     return true;
 }
 
@@ -707,43 +718,82 @@ gboolean hotplug_tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-void write_text_macros(app_state *s)
+// Label of a button row for messages: "Button 3" / "Easy-Shift + button 3".
+std::string button_label(int i)
 {
+    return (i < HALF ? "Button " : "Easy-Shift + button ") + std::to_string(i % HALF + 1);
+}
+
+rossat_macro *scratch_macro()
+{
+    static rossat_macro m; // ~2 kB, too big for comfort on the stack of a callback
+    std::memset(&m, 0, sizeof m);
+    return &m;
+}
+
+// Checks the text fields before anything is written. Returns false and fills
+// `msg` when a shortcut or macro text cannot be stored.
+bool validate_buttons(app_state *s, std::string *msg)
+{
+    for (int i = 0; i < ROSSAT_BUTTON_COUNT; ++i) {
+        int t = combo_type(s->buttons[i].combo);
+        const char *text = gtk_entry_get_text(GTK_ENTRY(s->buttons[i].text));
+        if (t == ROSSAT_BT_SHORTCUT) {
+            uint8_t mods = 0, key = 0;
+            if (rossat_parse_shortcut(text, &mods, &key) == ROSSAT_OK)
+                continue;
+            // an untouched shortcut the parser cannot express (e.g. no key) is kept as stored
+            const rossat_button &orig = s->loaded_buttons.buttons[i];
+            char sc[64] = "";
+            if (orig.type == ROSSAT_BT_SHORTCUT)
+                rossat_format_shortcut(orig.param1, orig.param2, sc, sizeof sc);
+            if (orig.type == ROSSAT_BT_SHORTCUT && std::strcmp(sc, text) == 0)
+                continue;
+            *msg = button_label(i) + (*text ? std::string(": '") + text + "' is not a key combination (e.g. ctrl+c)"
+                                            : std::string(": enter a key combination (e.g. ctrl+c)"));
+            return false;
+        }
+        if (t == ROSSAT_BT_MACRO && *text) {
+            size_t bad = 0;
+            if (rossat_macro_from_text(text, 20, scratch_macro(), &bad) == ROSSAT_OK)
+                continue;
+            rossat_macro *probe = scratch_macro();
+            const std::string ch(1, text[bad]);
+            bool typeable = rossat_macro_from_text(ch.c_str(), 0, probe, nullptr) == ROSSAT_OK;
+            *msg = button_label(i) + (typeable ? ": macro text is too long"
+                                               : ": macro text has a character that cannot be typed (position " +
+                                                     std::to_string(bad + 1) + ", US layout ASCII only)");
+            return false;
+        }
+    }
+    return true;
+}
+
+// Stores the macro text fields. Returns the number of macros written, or a
+// negative rossat_error.
+int write_text_macros(app_state *s)
+{
+    int written = 0;
     for (int i = 0; i < ROSSAT_BUTTON_COUNT; ++i) {
         if (combo_type(s->buttons[i].combo) != ROSSAT_BT_MACRO)
             continue;
         const char *text = gtk_entry_get_text(GTK_ENTRY(s->buttons[i].text));
         if (!text || !*text)
             continue; // keep whatever macro is stored
-        static rossat_macro m;
-        std::memset(&m, 0, sizeof m);
-        m.profile = static_cast<uint8_t>(s->edit_profile);
-        m.button = static_cast<uint8_t>(i);
-        m.loop = 1;
-        std::snprintf(m.set_name, sizeof m.set_name, "rossat");
-        std::snprintf(m.name, sizeof m.name, "button %d", i + 1);
-        for (const char *p = text; *p && m.count + 4 <= ROSSAT_MACRO_KEYSTROKES; ++p) {
-            uint8_t usage = 0;
-            bool shift = false;
-            char ch = *p;
-            if (ch >= 'a' && ch <= 'z') usage = static_cast<uint8_t>(0x04 + ch - 'a');
-            else if (ch >= 'A' && ch <= 'Z') { usage = static_cast<uint8_t>(0x04 + ch - 'A'); shift = true; }
-            else if (ch >= '1' && ch <= '9') usage = static_cast<uint8_t>(0x1e + ch - '1');
-            else if (ch == '0') usage = 0x27;
-            else if (ch == ' ') usage = 0x2c;
-            else if (ch == '.') usage = 0x37;
-            else if (ch == ',') usage = 0x36;
-            else if (ch == '-') usage = 0x2d;
-            else continue;
-            if (shift) m.keys[m.count++] = {0xe1, ROSSAT_KEY_PRESS, 20};
-            m.keys[m.count++] = {usage, ROSSAT_KEY_PRESS, 20};
-            m.keys[m.count++] = {usage, ROSSAT_KEY_RELEASE, 20};
-            if (shift) m.keys[m.count++] = {0xe1, ROSSAT_KEY_RELEASE, 20};
-        }
-        int r = rossat_write_macro(s->dev, &m);
+        rossat_macro *m = scratch_macro();
+        m->profile = static_cast<uint8_t>(s->edit_profile);
+        m->button = static_cast<uint8_t>(i);
+        m->loop = 1;
+        std::snprintf(m->set_name, sizeof m->set_name, "rossat");
+        std::snprintf(m->name, sizeof m->name, "button %d", i + 1);
+        int r = rossat_macro_from_text(text, 20, m, nullptr);
+        if (r == ROSSAT_OK)
+            r = rossat_write_macro(s->dev, m);
         if (r != ROSSAT_OK)
-            report_error(s, "Writing macro failed", r);
+            return r;
+        ++written;
     }
+    return written;
 }
 
 void on_apply(GtkButton *, gpointer data)
@@ -751,28 +801,51 @@ void on_apply(GtkButton *, gpointer data)
     auto *s = static_cast<app_state *>(data);
     if (!s->dev || !s->loaded)
         return;
+    std::string problem;
+    if (!validate_buttons(s, &problem)) {
+        set_status(s, problem.c_str(), "error");
+        return;
+    }
     collect(s);
+    // Only reports that differ from what the mouse holds are written: less
+    // flash wear, and a settings write makes the firmware take the LEDs back.
+    uint8_t encoded[ROSSAT_SETTINGS_SIZE];
+    rossat_settings_encode(&s->settings, encoded);
+    bool settings_changed = std::memcmp(encoded, s->settings.raw, sizeof encoded) != 0;
+    bool buttons_changed = std::memcmp(&s->button_data, &s->loaded_buttons, sizeof s->button_data) != 0;
     set_status(s, "Writing to device…", nullptr);
     while (gtk_events_pending())
         gtk_main_iteration();
-    int r = rossat_write_settings(s->dev, &s->settings);
-    if (r == ROSSAT_OK)
+    if (!s->dev)
+        return; // unplugged while the events ran
+    int r = ROSSAT_OK;
+    if (settings_changed)
+        r = rossat_write_settings(s->dev, &s->settings);
+    if (r == ROSSAT_OK && buttons_changed)
         r = rossat_write_buttons(s->dev, &s->button_data);
-    if (r != ROSSAT_OK) {
-        if (r == ROSSAT_ERR_IO)
-            disconnect(s, "Device disconnected");
-        else
-            report_error(s, "Writing failed", r);
+    int macros = r == ROSSAT_OK ? write_text_macros(s) : 0;
+    if (macros < 0)
+        r = macros;
+    if (r == ROSSAT_ERR_IO) {
+        disconnect(s, "Device disconnected");
         return;
     }
-    write_text_macros(s);
+    // host-side lighting options (engine effect, Easy-Shift colour) may have
+    // changed even when the mouse reports did not
     if (s->engine)
         rossat_engine_reload(s->engine);
-    char msg[64];
-    std::snprintf(msg, sizeof msg, "Profile %d saved to the mouse", s->edit_profile + 1);
-    set_status(s, msg, "connected");
+    bool wrote = settings_changed || buttons_changed || macros > 0;
     // re-read so the raw view and unknown bytes reflect the device state
-    load_profile(s);
+    if ((wrote || r != ROSSAT_OK) && !load_profile(s, true))
+        return;
+    if (r != ROSSAT_OK) {
+        report_error(s, "Writing failed", r);
+        return;
+    }
+    char msg[64];
+    std::snprintf(msg, sizeof msg, wrote ? "Profile %d saved to the mouse" : "Profile %d is up to date",
+                  s->edit_profile + 1);
+    set_status(s, msg, "connected");
 }
 
 void on_reload(GtkButton *, gpointer data)
@@ -790,6 +863,10 @@ void on_activate_profile(GtkButton *, gpointer data)
     if (!s->dev)
         return;
     int r = rossat_set_active_profile(s->dev, static_cast<uint8_t>(s->edit_profile));
+    if (r == ROSSAT_ERR_IO) {
+        disconnect(s, "Device disconnected");
+        return;
+    }
     if (r != ROSSAT_OK) {
         report_error(s, "Switching profile failed", r);
         return;
@@ -1194,6 +1271,18 @@ gboolean engine_tick(gpointer data)
     if (!s->engine && ++s->engine_retry % 10 == 0)
         start_engine(s);
     set_engine_label(s);
+    // Every 2 s: follow profile switches made on the mouse (moves the marker)
+    // and notice an unplugged mouse. Not during calibration.
+    if (s->dev && !s->calib_dialog && ++s->tick % 4 == 0) {
+        uint8_t active = 0;
+        int r = rossat_get_active_profile(s->dev, &active, nullptr);
+        if (r == ROSSAT_ERR_IO) {
+            disconnect(s, "Device disconnected");
+        } else if (r == ROSSAT_OK && active < ROSSAT_PROFILE_COUNT && active != s->active_profile) {
+            s->active_profile = active;
+            update_profile_buttons(s);
+        }
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -1450,6 +1539,7 @@ void on_calib_destroy(GtkWidget *, gpointer data)
     if (c->running && c->app->dev) // closed mid-way: keep the old calibration
         rossat_calibration_finish(c->app->dev, 0);
     update_tdcu_label(c->app);
+    c->app->calib_dialog = nullptr;
     delete c;
 }
 
@@ -1461,6 +1551,7 @@ void on_calibrate(GtkButton *, gpointer data)
     auto *c = new calib_state;
     c->app = s;
     c->dialog = gtk_dialog_new();
+    s->calib_dialog = c->dialog;
     gtk_window_set_title(GTK_WINDOW(c->dialog), "Sensor calibration");
     gtk_window_set_transient_for(GTK_WINDOW(c->dialog), GTK_WINDOW(s->window));
     gtk_window_set_modal(GTK_WINDOW(c->dialog), TRUE);
@@ -1663,8 +1754,6 @@ void schedule_auto_apply(app_state *s)
         return;
     if (s->auto_apply_source)
         g_source_remove(s->auto_apply_source);
-    if (s->engine_source)
-        g_source_remove(s->engine_source);
     // debounce: one write after the user stops dragging / typing
     s->auto_apply_source = g_timeout_add(700, auto_apply_fire, s);
 }
@@ -1679,6 +1768,34 @@ void on_any_notify(GObject *, GParamSpec *, gpointer data)
     schedule_auto_apply(static_cast<app_state *>(data));
 }
 
+// Text fields are applied when the user is done with them (Enter or leaving
+// the field), not per keystroke: a write re-reads the profile and would reset
+// a half-typed shortcut or split a macro text in two.
+void on_entry_changed(GtkEditable *e, gpointer data)
+{
+    if (!static_cast<app_state *>(data)->updating)
+        g_object_set_data(G_OBJECT(e), "rs-dirty", GINT_TO_POINTER(1));
+}
+
+void entry_commit(GtkWidget *w, app_state *s)
+{
+    if (!g_object_get_data(G_OBJECT(w), "rs-dirty"))
+        return;
+    g_object_set_data(G_OBJECT(w), "rs-dirty", nullptr);
+    schedule_auto_apply(s);
+}
+
+void on_entry_activate(GtkEntry *e, gpointer data)
+{
+    entry_commit(GTK_WIDGET(e), static_cast<app_state *>(data));
+}
+
+gboolean on_entry_focus_out(GtkWidget *w, GdkEvent *, gpointer data)
+{
+    entry_commit(w, static_cast<app_state *>(data));
+    return FALSE;
+}
+
 // Connects every editing widget below `w` to the auto-apply debouncer.
 // Widgets tagged "rs-no-autoapply" (app preferences, engine switch) are skipped.
 void hook_auto_apply(app_state *s, GtkWidget *w)
@@ -1687,8 +1804,11 @@ void hook_auto_apply(app_state *s, GtkWidget *w)
         return;
     if (GTK_IS_SPIN_BUTTON(w))
         g_signal_connect(w, "value-changed", G_CALLBACK(on_any_change), s);
-    else if (GTK_IS_ENTRY(w))
-        g_signal_connect(w, "changed", G_CALLBACK(on_any_change), s);
+    else if (GTK_IS_ENTRY(w)) {
+        g_signal_connect(w, "changed", G_CALLBACK(on_entry_changed), s);
+        g_signal_connect(w, "activate", G_CALLBACK(on_entry_activate), s);
+        g_signal_connect(w, "focus-out-event", G_CALLBACK(on_entry_focus_out), s);
+    }
     else if (GTK_IS_COLOR_BUTTON(w))
         g_signal_connect(w, "color-set", G_CALLBACK(on_any_change), s);
     else if (GTK_IS_TOGGLE_BUTTON(w))
@@ -1722,6 +1842,11 @@ void on_auto_apply_toggled(GObject *sw, GParamSpec *, gpointer data)
 void on_destroy(GtkWidget *, gpointer data)
 {
     auto *s = static_cast<app_state *>(data);
+    g_signal_handlers_disconnect_by_func(s->window, reinterpret_cast<gpointer>(tray_sync), s);
+    if (s->calib_dialog)
+        gtk_widget_destroy(s->calib_dialog); // discards a running calibration, needs s->dev
+    if (s->engine_source)
+        g_source_remove(s->engine_source);
     if (s->hotplug_source)
         g_source_remove(s->hotplug_source);
     if (s->preview_source)
@@ -1851,6 +1976,10 @@ GtkWidget *rossat_window_new(GtkApplication *app, bool force_minimized)
     update_profile_buttons(s);
     set_engine_label(s);
     g_signal_connect_swapped(s->window, "map", G_CALLBACK(connect_device), s);
+    // keep the tray menu label right however the window gets shown or hidden
+    // (a second launch presents it without going through show_window)
+    g_signal_connect_swapped(s->window, "show", G_CALLBACK(tray_sync), s);
+    g_signal_connect_swapped(s->window, "hide", G_CALLBACK(tray_sync), s);
 
     // auto apply: hook every editing widget except app-level switches
     for (GtkWidget *w : {s->pref_tray, s->pref_start_min, s->group_color})

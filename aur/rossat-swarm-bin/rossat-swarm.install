@@ -3,8 +3,8 @@ post_install() {
     udevadm trigger --subsystem-match=hidraw 2>/dev/null
     cat <<'MSG'
 ==> rossat-swarm: replug the mouse (or re-login) so the udev rule grants access.
-==> AIMO / Heartbeat / Easy-Shift lighting is drawn by the PC. Run it with
-    the GUI's Engine switch, `rossat-swarm --minimized` in your autostart, or
+==> AIMO / Heartbeat / Easy-Shift lighting is drawn by the PC while the GUI is
+    open or in the tray (`rossat-swarm --minimized` in your autostart), or by
       systemctl --user enable --now rossat-engine.service
 MSG
 }
